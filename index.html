@@ -864,10 +864,10 @@
         };
     }
 
-    async function deflateSingleFile(name, dataBytes) {
-        // Let JSZip produce the DEFLATE stream. We only take the compressed
-        // payload out of that temporary ZIP; the Splitgate ZIP itself is
-        // assembled by our surgical writer below.
+    async function buildCompressedZipEntry(name, dataBytes) {
+        // Let JSZip produce a valid single-entry ZIP (header + DEFLATE stream).
+        // We either extract compressedData for existing entries or use the full
+        // entry when adding a new file (such as info.json) to the archive.
         const tempZip = new JSZip();
         tempZip.file(name, dataBytes, { compression: 'DEFLATE' });
         const tempBytes = await tempZip.generateAsync({
@@ -876,10 +876,18 @@
             compressionOptions: { level: 6 }
         });
         const parsed = parseZipStructure(tempBytes.buffer);
-        if (parsed.entries.length !== 1 || parsed.entries[0].method !== 8) {
+        if (parsed.entries.length !== 1) {
+            throw new Error(`Could not create ZIP entry for ${name}.`);
+        }
+        return parsed.entries[0];
+    }
+
+    async function deflateSingleFile(name, dataBytes) {
+        const entry = await buildCompressedZipEntry(name, dataBytes);
+        if (entry.method !== 8) {
             throw new Error('Could not create a DEFLATE stream for the changed ZIP entry.');
         }
-        return parsed.entries[0].compressedData;
+        return entry.compressedData;
     }
 
     function concatUint8Arrays(parts) {
@@ -932,7 +940,8 @@
         const parsed = map.zipStructure;
         const rebuiltLocalParts = [];
         const rebuiltCentralParts = [];
-        const offsets = new Map();
+        const centralRecords = [];
+        const matchedKeys = new Set();
         let outputOffset = 0;
 
         for (const entry of parsed.entries) {
@@ -944,6 +953,7 @@
             let uncompressedSize = entry.uncompressedSize;
 
             if (change) {
+                matchedKeys.add(key);
                 const data = change.data;
                 compressedData = entry.method === 0 ? data : await deflateSingleFile(entry.name, data);
                 crc = crc32(data);
@@ -959,42 +969,55 @@
                 uncompressedSize
             );
 
-            offsets.set(key, outputOffset);
+            centralRecords.push({
+                entry,
+                crc,
+                compressedSize: compressedData.length,
+                uncompressedSize,
+                offset: outputOffset
+            });
             rebuiltLocalParts.push(localHeader, compressedData);
             outputOffset += localHeader.length + compressedData.length;
         }
 
+        // Append any new entries (e.g. info.json or screenshot.jpg) that were
+        // not present in the original .bin archive.
+        for (const [key, change] of changedEntries.entries()) {
+            if (matchedKeys.has(key)) continue;
+            const newEntry = await buildCompressedZipEntry(change.name, change.data);
+            const localHeader = makeLocalHeader(
+                newEntry,
+                newEntry.crc,
+                newEntry.compressedSize,
+                newEntry.uncompressedSize
+            );
+
+            centralRecords.push({
+                entry: newEntry,
+                crc: newEntry.crc,
+                compressedSize: newEntry.compressedSize,
+                uncompressedSize: newEntry.uncompressedSize,
+                offset: outputOffset
+            });
+            rebuiltLocalParts.push(localHeader, newEntry.compressedData);
+            outputOffset += localHeader.length + newEntry.compressedData.length;
+        }
+
         const centralOffset = outputOffset;
         let centralSize = 0;
-        for (const entry of parsed.entries) {
-            const key = entry.name.toLowerCase();
-            const change = changedEntries.get(key);
-            let crc = entry.crc;
-            let compressedSize = entry.compressedSize;
-            let uncompressedSize = entry.uncompressedSize;
-
-            if (change) {
-                const data = change.data;
-                // Reuse the already generated payload from the local rebuild.
-                const localPartsIndex = parsed.entries.indexOf(entry) * 2;
-                const compressedData = rebuiltLocalParts[localPartsIndex + 1];
-                crc = crc32(data);
-                compressedSize = compressedData.length;
-                uncompressedSize = data.length;
-            }
-
+        for (const record of centralRecords) {
             const centralHeader = makeCentralHeader(
-                entry,
-                crc,
-                compressedSize,
-                uncompressedSize,
-                offsets.get(key)
+                record.entry,
+                record.crc,
+                record.compressedSize,
+                record.uncompressedSize,
+                record.offset
             );
             rebuiltCentralParts.push(centralHeader);
             centralSize += centralHeader.length;
         }
 
-        const eocd = makeEocd(parsed.eocd, centralOffset, centralSize, parsed.entries.length);
+        const eocd = makeEocd(parsed.eocd, centralOffset, centralSize, centralRecords.length);
         return concatUint8Arrays([...rebuiltLocalParts, ...rebuiltCentralParts, eocd]);
     }
 
@@ -1379,13 +1402,15 @@
                 delete infoObj.description;
             }
 
+            const infoPath = map.infoPath || 'info.json';
             const infoBytes = encodeUtf8(JSON.stringify(infoObj, null, 2));
-            changedEntries.set((map.infoPath || 'info.json').toLowerCase(), { data: infoBytes });
+            changedEntries.set(infoPath.toLowerCase(), { name: infoPath, data: infoBytes });
         }
 
         if (map.isImageEdited && map.imageBlob) {
+            const imagePath = map.imagePath || 'screenshot.jpg';
             const imageBytes = new Uint8Array(await map.imageBlob.arrayBuffer());
-            changedEntries.set(map.imagePath.toLowerCase(), { data: imageBytes });
+            changedEntries.set(imagePath.toLowerCase(), { name: imagePath, data: imageBytes });
         }
 
         // Surgical rebuild: Info.json and Screenshot are replaced, while
